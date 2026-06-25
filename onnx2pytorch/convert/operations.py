@@ -55,6 +55,13 @@ def get_init_parameter(modules, item, default):
     return default
 
 
+def _smart_turn_ops_enabled(quirks):
+    smart_turn = quirks.get("SmartTurn", {})
+    if isinstance(smart_turn, dict):
+        return bool(smart_turn.get("enabled", False))
+    return bool(smart_turn)
+
+
 def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=True, quirks=None):
     """
     Convert onnx model operations. Yields onnx's operator_id, operator_name and
@@ -75,13 +82,24 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
     -------
     iterator: (op_id, op_name, op)
     """
+    quirks = quirks if isinstance(quirks, dict) else {}
     weights = {tensor.name: tensor for tensor in onnx_graph.initializer}
+    smart_turn_make_op = None
+    if _smart_turn_ops_enabled(quirks):
+        from onnx2pytorch.operations.smart_turn_ops import (
+            make_smart_turn_op as smart_turn_make_op,
+        )
 
     for i, node in enumerate(onnx_graph.node):
         # extract only useful inputs
         params = [weights[par_name] for par_name in node.input if par_name in weights]
 
-        if node.op_type == "Add":
+        smart_turn_op = (
+            smart_turn_make_op(node, quirks.get("SmartTurn", {}))
+            if smart_turn_make_op is not None else None)
+        if smart_turn_op is not None:
+            op = smart_turn_op
+        elif node.op_type == "Add":
             op = Add(feature_dim=batch_dim + 1)  # 0 for CV models and 1 for NLP
         elif node.op_type == "And":
             op = OperatorWrapper(torch.logical_and)
