@@ -19,6 +19,7 @@ class Resize(Operator):
         super().__init__()
 
     def forward(self, inp, roi=empty_tensor, scales=empty_tensor, sizes=empty_tensor):
+        """Resize spatial dimensions using one fixed sizes or scales vector."""
         if roi.nelement() > 0:
             warnings.warn("Pytorch's interpolate uses no roi. Result might differ.")
 
@@ -38,21 +39,15 @@ class Resize(Operator):
 
         if len(scales) == 0:
             scales = None
-            for i in range(len(sizes)):
-                if isinstance(sizes[i], torch.Tensor):
-                    sizes[i] = float(sizes[i])
+            # Target dimensions are integers; interpolation scales are floating point.
+            sizes = tuple(int(size) for size in sizes)
         elif len(sizes) == 0:
             sizes = None
-            for i in range(len(scales)):
-                if isinstance(scales[i], torch.Tensor):
-                    scales[i] = float(scales[i])
+            scales = tuple(float(scale) for scale in scales)
         else:
             raise ValueError(
                 "Only one of the two, scales or sizes, needs to be defined."
             )
-            
-        # inside the scales, if each element is a one-element tensor, extract it to a float. 
-        scales = tuple([tmp.item() if isinstance(tmp, torch.Tensor) else tmp for tmp in scales])
         return F.interpolate(
             inp,
             scale_factor=scales,
