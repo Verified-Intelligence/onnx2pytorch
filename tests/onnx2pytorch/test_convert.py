@@ -151,11 +151,11 @@ def test_batchnorm_wrapper_uses_supplied_affine_and_statistics():
     from onnx2pytorch.operations import BatchNormWrapper
 
     layer = BatchNormWrapper([
-        torch.ones(1), torch.zeros(1), torch.zeros(1), torch.ones(1)], eps=0.).eval()
+        torch.ones(1), torch.zeros(1), torch.zeros(1), torch.ones(1)], eps=.25).eval()
     values = torch.tensor([[3.], [5.]])
     torch.testing.assert_close(
         layer(values, torch.tensor([2.]), torch.tensor([3.]),
-              torch.tensor([1.]), torch.tensor([4.])),
+              torch.tensor([1.]), torch.tensor([3.75])),
         torch.tensor([[5.], [7.]]))
 
 
