@@ -87,7 +87,7 @@ def test_extract_attr_values(kwargs, value):
                 coordinate_transformation_mode="align_corners",
                 extrapolation_value=1,
             ),
-            dict(mode="nearest", align_corners=True, extrapolation_value=1),
+            dict(mode="nearest", coordinate_transformation_mode="align_corners", extrapolation_value=1),
         ],
         [
             onnx.helper.make_node(

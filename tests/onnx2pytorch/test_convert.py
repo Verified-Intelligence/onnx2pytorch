@@ -186,3 +186,29 @@ def test_convert_extension_only_graph():
     # The shifted inputs are 0 and 1, whose GELU values are 0 and Phi(1).
     torch.testing.assert_close(converted(torch.tensor([[-.5, .5]])),
                                torch.tensor([[0., .8413447460685429]]))
+
+
+@pytest.mark.parametrize("opset", [10, 11, 13])
+@pytest.mark.parametrize("constant_node", [False, True])
+def test_convert_resize_source_defaults(opset, constant_node):
+    """Source-version layouts and fixed scales preserve integer nearest enlargement."""
+    helper = onnx.helper
+    x = helper.make_tensor_value_info("X", onnx.TensorProto.DOUBLE, ["batch", 1, 1, 2])
+    y = helper.make_tensor_value_info("Y", onnx.TensorProto.DOUBLE, ["batch", 1, 1, 4])
+    scales = numpy_helper.from_array(np.array([1., 1., 1., 2.], np.float32), name="scales")
+    nodes, initializers = [], []
+    if constant_node:
+        nodes.append(helper.make_node("Constant", [], ["scales"], value=scales))
+    else:
+        initializers.append(scales)
+    inputs = ["X", "scales"]
+    if opset >= 11:
+        initializers.append(numpy_helper.from_array(np.empty(0, np.float32), name="roi"))
+        inputs.insert(1, "roi")
+    nodes.append(helper.make_node("Resize", inputs, ["Y"]))
+    model = helper.make_model(helper.make_graph(nodes, "resize", [x], [y], initializers),
+                              opset_imports=[helper.make_opsetid("", opset)], ir_version=8)
+    converted = ConvertModel(model, experimental=True).eval()
+    values = torch.tensor([[[[2., 7.]]], [[[5., -1.]]]], dtype=torch.float64, device="cpu")
+    expected = values.new_tensor([[[[2., 2., 7., 7.]]], [[[5., 5., -1., -1.]]]])
+    torch.testing.assert_close(converted(values), expected)

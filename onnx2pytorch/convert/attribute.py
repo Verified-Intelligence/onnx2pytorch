@@ -1,5 +1,3 @@
-import warnings
-
 import onnx
 from onnx import numpy_helper
 
@@ -54,7 +52,10 @@ def extract_attributes(node):
     """Extract onnx attributes. Map onnx feature naming to pytorch."""
     kwargs = {}
     for attr in node.attribute:
-        if attr.name == "activation_alpha":
+        if node.op_type == "Resize":
+            # Resize conversion checks source coordinate and interpolation rules together.
+            kwargs[attr.name] = extract_attr_values(attr)
+        elif attr.name == "activation_alpha":
             kwargs["activation_alpha"] = extract_attr_values(attr)
         elif attr.name == "activation_beta":
             kwargs["activation_beta"] = extract_attr_values(attr)
@@ -93,15 +94,6 @@ def extract_attributes(node):
             kwargs["center_point_box"] = extract_attr_values(attr)
         elif attr.name == "clip":
             kwargs["clip"] = extract_attr_values(attr)
-        elif attr.name == "coordinate_transformation_mode":
-            arg = extract_attr_values(attr)
-            if arg == "align_corners":
-                kwargs["align_corners"] = True
-            else:
-                warnings.warn(
-                    "Pytorch's interpolate uses no coordinate_transformation_mode={}. "
-                    "Result might differ.".format(arg)
-                )
         elif attr.name == "count_include_pad":
             kwargs["count_include_pad"] = bool(extract_attr_values(attr))
         elif attr.name == "dilations":
@@ -188,9 +180,6 @@ def extract_attributes(node):
         elif attr.name == "broadcast":
             # Broadcasting should be supported by PyTorch (and onnx since version 7) by default
             pass
-        elif node.op_type == "Resize":
-            # These parameters are not used, warn in Resize operator
-            kwargs[attr.name] = extract_attr_values(attr)
         else:
             raise NotImplementedError(
                 "Extraction of attribute {} not implemented.".format(attr.name)

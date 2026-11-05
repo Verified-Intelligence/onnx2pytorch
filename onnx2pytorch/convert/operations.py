@@ -62,6 +62,68 @@ def _quantized_ops_enabled(quirks):
     return bool(quantized)
 
 
+def _convert_resize(node, graph, opset_version):
+    """Convert source Resize rules equivalent to native spatial interpolation.
+
+    Nearest half-pixel enlargement matches repetition at integer scales for
+    either tie preference. Fixed source operands establish that equivalence;
+    asymmetric/floor and native linear coordinates need no integer-scale proof.
+    """
+    attrs = extract_attributes(node)
+    mode = attrs.pop("mode", "nearest")
+    coordinate = attrs.pop("coordinate_transformation_mode",
+                           "half_pixel" if opset_version >= 11 else "asymmetric")
+    nearest = attrs.pop("nearest_mode", "round_prefer_floor" if opset_version >= 11 else "floor")
+    # These attributes affect interpolation outside the admitted native rules.
+    if (attrs.pop("antialias", 0) or attrs.pop("exclude_outside", 0)
+            or attrs.pop("keep_aspect_ratio_policy", "stretch") != "stretch"):
+        raise NotImplementedError("Resize requires unfiltered stretch interpolation")
+    attrs.pop("extrapolation_value", None)  # Used by crop-and-resize coordinates.
+    attrs.pop("cubic_coeff_a", None)  # Used by cubic interpolation.
+    if attrs:
+        raise NotImplementedError(f"Unsupported Resize attributes: {sorted(attrs)}")
+    if mode == "linear":
+        if coordinate not in ("half_pixel", "align_corners"):
+            raise NotImplementedError(f"Linear Resize coordinates {coordinate} are unsupported")
+        return Resize(mode=mode, align_corners=coordinate == "align_corners")
+    if mode != "nearest":
+        raise NotImplementedError(f"Resize interpolation {mode} is unsupported")
+    if opset_version >= 11 and coordinate == "asymmetric" and nearest == "floor":
+        return Resize()
+    half_pixel = (coordinate in ("half_pixel", "pytorch_half_pixel")
+                  and nearest in ("round_prefer_floor", "round_prefer_ceil"))
+    if opset_version >= 11 and not half_pixel:
+        raise NotImplementedError(f"Nearest Resize {coordinate}/{nearest} is unsupported")
+
+    # Resolve only the fixed operands used in this proof, keeping large weights untouched.
+    names = set(node.input[1:])
+    constants = {item.name: numpy_helper.to_array(item) for item in graph.initializer
+                 if item.name in names}
+    for producer in graph.node:
+        if producer.op_type == "Constant" and producer.output[0] in names:
+            constants[producer.output[0]] = np.asarray(extract_attributes(producer)["constant"])
+    # Graph inputs remain runtime operands even when they have initializer defaults.
+    for item in graph.input:
+        constants.pop(item.name, None)
+    scales = constants.get(node.input[2] if opset_version >= 11 else node.input[1])
+    if (scales is None or scales.size == 0) and opset_version >= 11:
+        sizes = constants.get(node.input[3]) if len(node.input) > 3 else None
+        info = next((item for item in (*graph.input, *graph.value_info, *graph.output)
+                     if item.name == node.input[0]), None)
+        if sizes is not None and info is not None:
+            shape = [dim.dim_value for dim in info.type.tensor_type.shape.dim]
+            if len(shape) == len(sizes) and len(shape) >= 3 and all(
+                    size > 0 and target >= size and target % size == 0
+                    for size, target in zip(shape[2:], sizes[2:])):
+                return Resize()
+    if (scales is None or scales.ndim != 1 or len(scales) < 3
+            or not np.isfinite(scales).all() or (scales < 1).any()
+            or not np.equal(scales[:2], 1).all()
+            or (half_pixel and not np.equal(scales, np.floor(scales)).all())):
+        raise NotImplementedError("Resize coordinates require fixed equivalent enlargement scales")
+    return Resize() if opset_version >= 11 else Upsample()
+
+
 def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=True, quirks=None):
     """
     Convert onnx model operations. Yields onnx's operator_id, operator_name and
@@ -254,7 +316,7 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
             shape = np.copy(numpy_helper.to_array(shape[0])) if shape else None
             op = Reshape(enable_pruning, shape, quirks=quirks.get("Reshape"))
         elif node.op_type == "Resize":
-            op = Resize(**extract_attributes(node))
+            op = _convert_resize(node, onnx_graph, opset_version)
         elif node.op_type == "Scatter":
             op = Scatter(**extract_attributes(node))
         elif node.op_type == "ScatterElements":
