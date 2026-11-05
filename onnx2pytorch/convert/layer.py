@@ -10,6 +10,18 @@ from onnx2pytorch.operations import (
 from onnx2pytorch.convert.attribute import extract_attributes, extract_attr_values
 
 
+def _gemm(a, b, c=None, *, alpha=1, beta=1, trans_b=False):
+    """Evaluate Gemm with source-ordered matrices and an optional broadcast bias."""
+    result = alpha * torch.matmul(a, b.t() if trans_b else b)
+    return result if c is None else result + beta * c
+
+
+def _batch_norm_inference(x, scale, bias, mean, variance, *, eps=1e-5):
+    """Evaluate inference BatchNorm from its five source-ordered operands."""
+    return torch.nn.functional.batch_norm(
+        x, mean, variance, scale, bias, training=False, eps=eps)
+
+
 def extract_params(params):
     """Extract weights and biases."""
     param_length = len(params)
@@ -128,8 +140,8 @@ def convert_linear_layer(node, params):
     kwargs = {}
     weight, bias = extract_params(params)
     kwargs["bias"] = bias is not None
-    kwargs["in_features"] = weight.dims[1]
-    kwargs["out_features"] = weight.dims[0]
+    kwargs["in_features"] = weight.dims[0] if dc["transpose_weight"] else weight.dims[1]
+    kwargs["out_features"] = weight.dims[1] if dc["transpose_weight"] else weight.dims[0]
 
     # initialize layer and load weights
     layer = nn.Linear(**kwargs)
@@ -139,9 +151,10 @@ def convert_linear_layer(node, params):
     if dc.get("transpose_weight"):
         layer.weight.data = layer.weight.data.t()
 
-    layer.weight.data *= dc.get("weight_multiplier")
+    # Scaled parameters own their storage while source initializers retain their values.
+    layer.weight.data = layer.weight.data * dc.get("weight_multiplier")
     if layer.bias is not None:
-        layer.bias.data *= dc.get("bias_multiplier")
+        layer.bias.data = layer.bias.data * dc.get("bias_multiplier")
 
     return layer
 

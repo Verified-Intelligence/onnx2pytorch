@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import Counter
 from functools import partial
 import re
 
@@ -12,6 +12,8 @@ from torch.nn.modules.linear import Identity
 
 from onnx2pytorch.convert.attribute import extract_attributes
 from onnx2pytorch.convert.layer import (
+    _batch_norm_inference,
+    _gemm,
     convert_layer,
     convert_linear_layer,
     convert_batch_norm_layer,
@@ -146,6 +148,9 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
     """
     quirks = quirks if isinstance(quirks, dict) else {}
     weights = {tensor.name: tensor for tensor in onnx_graph.initializer}
+    # Source edge counts and published values establish private ownership for bias fusion.
+    source_uses = Counter(name for node in onnx_graph.node for name in node.input if name)
+    published_outputs = {output.name for output in onnx_graph.output}
     quantized_make_op = None
     if _quantized_ops_enabled(quirks):
         from onnx2pytorch.operations.quantized_ops import (
@@ -155,9 +160,6 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
     for i, node in enumerate(onnx_graph.node):
         if node.domain == "" and opset_version is None:
             raise ValueError("Standard ONNX operators require a main-domain opset import")
-        # extract only useful inputs
-        params = [weights[par_name] for par_name in node.input if par_name in weights]
-
         quantized_op = (
             quantized_make_op(node, quirks.get("Quantized", {}), opset_version=opset_version)
             if quantized_make_op is not None else None)
@@ -170,7 +172,16 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
         elif node.op_type == "AveragePool":
             op = convert_layer(node, "AvgPool")
         elif node.op_type == "BatchNormalization":
-            op = convert_batch_norm_layer(node, params=params)
+            if len(node.output) != 1:
+                raise NotImplementedError("BatchNormalization conversion supports inference output only")
+            if node.input[0] not in weights and all(name in weights for name in node.input[1:]):
+                op = convert_batch_norm_layer(node, params=[weights[name] for name in node.input[1:]])
+            else:
+                attrs = extract_attributes(node)
+                if not attrs.get("spatial", True):
+                    raise NotImplementedError("Non-spatial BatchNormalization is unsupported")
+                # Functional evaluation consumes every supplied scale, bias, and statistic.
+                op = partial(_batch_norm_inference, eps=attrs.get("eps", 1e-5))
         elif node.op_type == "Cast":
             op = Cast(**extract_attributes(node))
         elif node.op_type == "Ceil":
@@ -183,10 +194,12 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
             op = Constant(**extract_attributes(node))
         elif node.op_type == "ConstantOfShape":
             op = ConstantOfShape(**extract_attributes(node))
-        elif node.op_type == "Conv":
-            op = convert_layer(node, "Conv", params)
-        elif node.op_type == "ConvTranspose":
-            op = convert_layer(node, "ConvTranspose", params)
+        elif node.op_type in ("Conv", "ConvTranspose"):
+            if (node.input[0] in weights
+                    or any(name not in weights for name in node.input[1:] if name)):
+                raise NotImplementedError(
+                    f"{node.op_type} requires data at input 0 and initializer weights/bias at inputs 1/2")
+            op = convert_layer(node, node.op_type, [weights[name] for name in node.input[1:] if name])
         elif node.op_type == "Div":
             op = Div()
         elif node.op_type == "Elu":
@@ -209,7 +222,18 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
         elif node.op_type == "GatherND":
             op = GatherND(**extract_attributes(node))
         elif node.op_type == "Gemm":
-            op = convert_linear_layer(node, params)
+            attrs = extract_attributes(node)
+            if attrs.get("transpose_activation", False):
+                raise NotImplementedError("Gemm transA is unsupported")
+            if (node.input[0] not in weights and node.input[1] in weights
+                    and all(name in weights for name in node.input[2:] if name)):
+                op = convert_linear_layer(node, [weights[name] for name in node.input[1:] if name])
+            else:
+                if any(not name for name in node.input):
+                    raise NotImplementedError("Functional Gemm requires two inputs or a named bias")
+                op = partial(_gemm, alpha=attrs.get("weight_multiplier", 1),
+                             beta=attrs.get("bias_multiplier", 1),
+                             trans_b=not attrs.get("transpose_weight", True))
         elif node.op_type == "GlobalAveragePool":
             op = GlobalAveragePool()
         elif node.op_type == "Greater":
@@ -217,7 +241,8 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
         elif node.op_type == "Identity":
             op = nn.Identity()
         elif node.op_type == "InstanceNormalization":
-            op = convert_instance_norm_layer(node, params=params)
+            op = convert_instance_norm_layer(
+                node, params=[weights[name] for name in node.input if name in weights])
         elif node.op_type == "LeakyRelu":
             op = nn.LeakyReLU(**extract_attributes(node), inplace=True)
         elif node.op_type == "Less":
@@ -233,22 +258,16 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
         elif node.op_type == "LSTM":
             op = convert_lstm_layer(node, weights)
         elif node.op_type == "MatMul":
-            if params:
-                weight = torch.from_numpy(numpy_helper.to_array(params[0]))
-                if node.input[0] in weights:
-                    if weight.ndim == 2 and node.input[1] not in weights:
-                        op = nn.Linear(weight.shape[1], weight.shape[0], bias=False)
-                        op.weight.data = weight
-                    else:
-                        op = MatMul()
-                else:
-                    if weight.ndim == 2:
-                        op = nn.Linear(weight.shape[0], weight.shape[1], bias=False)
-                        op.weight.data = weight.t()
-                    else:
-                        op = MatMul()
+            op = MatMul()
+            if node.input[0] not in weights and node.input[1] in weights:
+                weight = torch.from_numpy(numpy_helper.to_array(weights[node.input[1]]))
+                if weight.ndim == 2:
+                    op = nn.Linear(weight.shape[0], weight.shape[1], bias=False)
+                    op.weight.data = weight.t()
                 # check if next node Add to add bias
-                if isinstance(op, nn.Linear) and i + 1 < len(onnx_graph.node):
+                if (isinstance(op, nn.Linear) and i + 1 < len(onnx_graph.node)
+                        and source_uses[node.output[0]] == 1
+                        and node.output[0] not in published_outputs):
                     next_node = onnx_graph.node[i + 1]
                     if next_node.op_type == "Add" and len(node.output) == 1:
                         bias = None
@@ -263,8 +282,6 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
                             node.output.pop()
                             node.output.extend(next_node.output)
                             onnx_graph.node.pop(i + 1)  # remove next node
-            else:
-                op = MatMul()
         elif node.op_type == "Max":
             op = OperatorWrapper(torch.max)
         elif node.op_type == "MaxPool":

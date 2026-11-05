@@ -126,6 +126,39 @@ def test_convert_linear_layer_all():
     torch.allclose(torch.from_numpy(y), out)
 
 
+@pytest.mark.parametrize("trans_b", [False, True])
+def test_convert_gemm_preserves_scaled_parameter_values(trans_b):
+    """Gemm scales owned parameters while preserving shared source tensors."""
+    # The rectangular matrix also pins Linear's input/output feature counts.
+    weight = np.array([[1., 2., 0.], [0., 1., 3.]], dtype=np.float32)
+    if trans_b:
+        weight = weight.T.copy()
+    bias = np.array([1., -2., 3.], dtype=np.float32)
+    params = [numpy_helper.from_array(weight), numpy_helper.from_array(bias)]
+    source_values = [numpy_helper.to_array(item).copy() for item in params]
+    node = onnx.helper.make_node(
+        "Gemm", ["X", "W", "B"], ["Y"], transB=int(trans_b), alpha=2., beta=3.)
+    layer = convert_linear_layer(node, params).eval()
+    assert (layer.in_features, layer.out_features) == (2, 3)
+    torch.testing.assert_close(layer(torch.tensor([[2., 4.]])),
+                               torch.tensor([[7., 10., 33.]]))
+    for parameter, expected in zip(params, source_values):
+        np.testing.assert_array_equal(numpy_helper.to_array(parameter), expected)
+
+
+def test_batchnorm_wrapper_uses_supplied_affine_and_statistics():
+    """Runtime scale, bias, mean, and variance retain their distinct roles."""
+    from onnx2pytorch.operations import BatchNormWrapper
+
+    layer = BatchNormWrapper([
+        torch.ones(1), torch.zeros(1), torch.zeros(1), torch.ones(1)], eps=0.).eval()
+    values = torch.tensor([[3.], [5.]])
+    torch.testing.assert_close(
+        layer(values, torch.tensor([2.]), torch.tensor([3.]),
+              torch.tensor([1.]), torch.tensor([4.])),
+        torch.tensor([[5.], [7.]]))
+
+
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("opset,axis,expected", [
     (11, None, [[[1 / 15, 2 / 15], [4 / 15, 8 / 15]]]),

@@ -57,7 +57,7 @@ class BatchNormWrapper(nn.Module):
         if scale is not None:
             getattr(self.bnu, "weight").data = scale
         if B is not None:
-            getattr(self.bnu, "bias").data = scale
+            getattr(self.bnu, "bias").data = B
         if input_mean is not None:
             getattr(self.bnu, "running_mean").data = input_mean
         if input_var is not None:
