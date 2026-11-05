@@ -91,11 +91,13 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
         )
 
     for i, node in enumerate(onnx_graph.node):
+        if node.domain == "" and opset_version is None:
+            raise ValueError("Standard ONNX operators require a main-domain opset import")
         # extract only useful inputs
         params = [weights[par_name] for par_name in node.input if par_name in weights]
 
         quantized_op = (
-            quantized_make_op(node, quirks.get("Quantized", {}))
+            quantized_make_op(node, quirks.get("Quantized", {}), opset_version=opset_version)
             if quantized_make_op is not None else None)
         if quantized_op is not None:
             op = quantized_op
@@ -266,9 +268,9 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
         elif node.op_type == "Slice":
             op = Slice(**extract_attributes(node))
         elif node.op_type == "Softmax":
-            kwargs = dict(dim=-1)
+            kwargs = dict(dim=1 if opset_version < 13 else -1)
             kwargs.update(extract_attributes(node))
-            op = nn.Softmax(**kwargs)
+            op = SuffixSoftmax(**kwargs) if opset_version < 13 else nn.Softmax(**kwargs)
         elif node.op_type == "Softplus":
             op = nn.Softplus(beta=1)
         elif node.op_type == "Softsign":

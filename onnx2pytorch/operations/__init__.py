@@ -28,6 +28,7 @@ from .scatterelements import ScatterElements
 from .scatternd import ScatterND
 from .shape import Shape
 from .slice import Slice
+from .softmax import SuffixSoftmax
 from .split import Split
 from .squeeze import Squeeze
 from .thresholdedrelu import ThresholdedRelu
@@ -69,6 +70,7 @@ __all__ = [
     "ScatterND",
     "Shape",
     "Slice",
+    "SuffixSoftmax",
     "Split",
     "Squeeze",
     "ThresholdedRelu",

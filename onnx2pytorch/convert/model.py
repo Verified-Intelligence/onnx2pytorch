@@ -118,7 +118,9 @@ class ConvertModel(nn.Module):
         self.input_names = get_inputs_names(onnx_model.graph)
         self.output_names = get_outputs_names(onnx_model.graph)
         quirks = quirks if isinstance(quirks, dict) else {}
-        opset_version = onnx_model.opset_import[0].version
+        # Standard operators use the version declared for their own domain.
+        opset_version = next((opset.version for opset in onnx_model.opset_import
+                              if opset.domain == ""), None)
 
         # Create mapping from node (identified by first output) to submodule
         self.mapping = {}

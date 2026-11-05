@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from onnx2pytorch.operations.softmax import SuffixSoftmax
 from onnx2pytorch.operations.quantized_ort_helpers import (
     ort_global_average_pool,
     ort_layer_norm,
@@ -334,7 +335,7 @@ class SkipLayerNormalization(nn.Module):
             simplified=False)
 
 
-def _make_op(node, quirks):
+def _make_op(node, quirks, opset_version):
     op_type = node.op_type
     if op_type == "Add":
         return BroadcastAdd()
@@ -345,7 +346,10 @@ def _make_op(node, quirks):
     if op_type == "Tanh":
         return Tanh()
     if op_type == "Softmax":
-        return Softmax(axis=_attr(node, "axis", -1))
+        axis = _attr(node, "axis", 1 if opset_version < 13 else -1)
+        if opset_version < 13:
+            return SuffixSoftmax(dim=axis, softmax=Softmax(axis=-1))
+        return Softmax(axis=axis)
     if op_type in ("ReduceMean", "ReduceSum"):
         return Reduce(
             op_type,
@@ -401,10 +405,20 @@ def _make_op(node, quirks):
     return None
 
 
-def make_quantized_op(node, quirks=None):
-    """Return a Quantized-compatible op for ``node``, or ``None``."""
+def make_quantized_op(node, quirks=None, opset_version=13):
+    """Return a Quantized-compatible op using the source main-domain version.
+
+    Parameters
+    ----------
+    node: onnx.NodeProto
+        Source operator.
+    quirks: dict, optional
+        Numerical backend settings.
+    opset_version: int or None
+        Main-domain version; extension-only graphs carry None.
+    """
     quirks = quirks if isinstance(quirks, dict) else {}
-    op = _make_op(node, quirks)
+    op = _make_op(node, quirks, opset_version)
     if op is None:
         return None
     op_name = f"{node.op_type}_{node.output[0]}"

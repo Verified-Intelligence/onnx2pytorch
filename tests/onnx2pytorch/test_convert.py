@@ -6,6 +6,7 @@ from onnx import numpy_helper
 from onnx.backend.test.case.node.gemm import gemm_reference_implementation
 from torch import nn
 
+from onnx2pytorch import ConvertModel
 from onnx2pytorch.convert import convert_linear_layer
 from onnx2pytorch.helpers import to_converted
 
@@ -123,3 +124,65 @@ def test_convert_linear_layer_all():
     op.eval()
     out = op(torch.from_numpy(a))
     torch.allclose(torch.from_numpy(y), out)
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("opset,axis,expected", [
+    (11, None, [[[1 / 15, 2 / 15], [4 / 15, 8 / 15]]]),
+    (11, 1, [[[1 / 15, 2 / 15], [4 / 15, 8 / 15]]]),
+    (11, -2, [[[1 / 15, 2 / 15], [4 / 15, 8 / 15]]]),
+    (13, None, [[[1 / 3, 2 / 3], [1 / 3, 2 / 3]]]),
+    (13, 1, [[[.2, .2], [.8, .8]]]),
+    (13, -2, [[[.2, .2], [.8, .8]]]),
+])
+def test_convert_softmax_source_groups(opset, axis, expected, quantized):
+    """Source versions define suffix groups or single-axis groups and their defaults."""
+    helper = onnx.helper
+    x = helper.make_tensor_value_info("X", onnx.TensorProto.DOUBLE, [1, 2, 2])
+    y = helper.make_tensor_value_info("Y", onnx.TensorProto.DOUBLE, [1, 2, 2])
+    attributes = {} if axis is None else {"axis": axis}
+    model = helper.make_model(helper.make_graph([
+        helper.make_node("Softmax", ["X"], ["Y"], **attributes)], "softmax", [x], [y]),
+        opset_imports=[helper.make_opsetid("", opset)], ir_version=8)
+    converted = ConvertModel(model, experimental=True, quirks={"Quantized": quantized}).eval()
+    # Logits with exponential weights 1,2,4,8 distinguish all three groupings.
+    inputs = torch.tensor([[[1., 2.], [4., 8.]]], dtype=torch.float64).log()
+    torch.testing.assert_close(converted(inputs), torch.tensor(expected, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("opset,extra_domain,extra_version", [
+    (13, "ai.onnx.ml", 1), (11, "test.unused", 99),
+])
+def test_convert_main_opset_with_other_domain_import(opset, extra_domain, extra_version):
+    """An unused domain's version leaves main-domain reduction groups unchanged."""
+    helper = onnx.helper
+    x = helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, 2, 2])
+    y = helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, 2, 2])
+    inputs = ["X", "axes"] if opset >= 13 else ["X"]
+    attributes = {} if opset >= 13 else {"axes": [1]}
+    axes = [numpy_helper.from_array(np.array([1], np.int64), name="axes")] if opset >= 13 else []
+    model = helper.make_model(helper.make_graph([
+        helper.make_node("ReduceSum", inputs, ["reduced"], keepdims=1, **attributes),
+        helper.make_node("Add", ["X", "reduced"], ["Y"]),
+    ], "domain_versions", [x], [y], axes), opset_imports=[
+        helper.make_opsetid(extra_domain, extra_version), helper.make_opsetid("", opset)],
+        ir_version=8)
+    converted = ConvertModel(model, experimental=True).eval()
+    values = torch.tensor([[[1., 2.], [4., 8.]]])
+    torch.testing.assert_close(converted(values), torch.tensor([[[6., 12.], [9., 18.]]]))
+
+
+def test_convert_extension_only_graph():
+    """A supported extension-only graph uses its declared extension domain."""
+    helper = onnx.helper
+    x = helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [1, 2])
+    y = helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1, 2])
+    bias = numpy_helper.from_array(np.array([.5, .5], np.float32), name="bias")
+    model = helper.make_model(helper.make_graph([
+        helper.make_node("BiasGelu", ["X", "bias"], ["Y"], domain="com.microsoft")],
+        "extension_only", [x], [y], [bias]),
+        opset_imports=[helper.make_opsetid("com.microsoft", 1)], ir_version=8)
+    converted = ConvertModel(model, experimental=True, quirks={"Quantized": True}).eval()
+    # The shifted inputs are 0 and 1, whose GELU values are 0 and Phi(1).
+    torch.testing.assert_close(converted(torch.tensor([[-.5, .5]])),
+                               torch.tensor([[0., .8413447460685429]]))
