@@ -193,6 +193,14 @@ def as_quant_numpy(value, dtype):
     return np.asarray(np.rint(array).clip(qmin, qmax).astype(dtype), dtype=dtype)
 
 
+def _as_quant_tensor(value, dtype):
+    if value.dtype == dtype:
+        return value
+    value = torch.round(value) if value.is_floating_point() else value.to(torch.int64)
+    limits = torch.iinfo(dtype)
+    return value.clamp(limits.min, limits.max).to(dtype)
+
+
 def ort_quantize_forward(x, scale, zero_point, qmin, qmax):
     y_dtype = dtype_from_zero_point(zero_point, qmin, qmax)
     session = _ort_quantize_session(y_dtype)
@@ -227,27 +235,56 @@ def ort_qlinear_matmul_forward(a, a_scale, a_zero, b, b_scale, b_zero,
 def ort_qgemm_forward(a, a_scale, a_zero, b, b_scale, b_zero, bias,
                       y_scale, y_zero, qmin, qmax, alpha, trans_a, trans_b):
     a_dtype = _dtype_from_value_or_zero_point(a, a_zero)
-    b_dtype = _dtype_from_value_or_zero_point(
-        b, b_zero, prefer_signed_float_weight=True)
-    y_dtype = dtype_from_zero_point(y_zero, qmin, qmax)
-    bias_dtype = _bias_dtype(bias)
-    session = _ort_qgemm_session(
-        a_dtype, b_dtype, y_dtype, bias_dtype,
-        _as_float_scalar(alpha), _as_int(trans_a), _as_int(trans_b))
+    b_dtype = _dtype_from_value_or_zero_point(b, b_zero, prefer_signed_float_weight=True)
+    y_dtype = np.dtype(np.float32) if y_zero is None else dtype_from_zero_point(y_zero, qmin, qmax)
     feed = {
-        "a": as_quant_numpy(a, a_dtype),
-        "a_scale": _as_float_numpy(a_scale),
-        "a_zero": as_quant_numpy(a_zero, a_dtype),
-        "b": as_quant_numpy(b, b_dtype),
-        "b_scale": _as_float_numpy(b_scale),
-        "b_zero": as_quant_numpy(b_zero, b_dtype),
-        "y_scale": _as_float_numpy(y_scale),
-        "y_zero": as_quant_numpy(y_zero, y_dtype),
+        "a": as_quant_numpy(a, a_dtype), "a_zero": as_quant_numpy(a_zero, a_dtype),
+        "b": as_quant_numpy(b, b_dtype), "b_zero": as_quant_numpy(b_zero, b_dtype),
+        "a_scale": _as_float_numpy(a_scale), "b_scale": _as_float_numpy(b_scale),
     }
-    if bias_dtype is not None:
-        feed["bias"] = _as_bias_numpy(bias, bias_dtype)
-    y = session.run(None, feed)[0]
-    return _float_tensor_like(y, a)
+    if bias is not None:
+        feed["bias"] = _as_bias_numpy(bias, np.int32)
+    if y_scale is not None:
+        feed["y_scale"] = _as_float_numpy(y_scale)
+    if y_zero is not None:
+        feed["y_zero"] = as_quant_numpy(y_zero, y_dtype)
+    session = _ort_qgemm_session(
+        a_dtype, b_dtype, y_dtype, bias is not None, y_scale is not None,
+        _as_float_scalar(alpha), _as_int(trans_a), _as_int(trans_b))
+    return _float_tensor_like(session.run(None, feed)[0], a)
+
+
+class _ORTQGemmOp(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, surrogate, a, a_scale, a_zero, b, b_scale, b_zero,
+                bias, y_scale, y_zero, alpha, trans_a, trans_b):
+        return ort_qgemm_forward(a, a_scale, a_zero, b, b_scale, b_zero, bias,
+                                 y_scale, y_zero, None, None, alpha, trans_a, trans_b)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return (grad_output,) + (None,) * 12
+
+    @staticmethod
+    def symbolic(g, surrogate, a, a_scale, a_zero, b, b_scale, b_zero,
+                 bias, y_scale, y_zero, alpha, trans_a, trans_b):
+        from torch.onnx import symbolic_helper
+
+        inputs = [a, a_scale, a_zero, b, b_scale, b_zero]
+        for operand in (bias, y_scale, y_zero):
+            if symbolic_helper._is_none(operand):
+                operand = symbolic_helper._optional_input_placeholder_tensor(g)
+            inputs.append(operand)
+        output = g.op("com.microsoft::QGemm", *inputs, alpha_f=alpha,
+                      transA_i=trans_a, transB_i=trans_b)
+        sizes = [symbolic_helper._get_tensor_dim_size(a, 1 if trans_a else 0),
+                 symbolic_helper._get_tensor_dim_size(b, 0 if trans_b else 1)]
+        dtype_input = a_scale if symbolic_helper._is_none(y_zero) else y_zero
+        output.setType(dtype_input.type().with_sizes(sizes))
+        # The converter represents integer activation codes as floating tensors for gradients.
+        if not symbolic_helper._is_none(y_zero):
+            output = g.op("Cast", output, to_i=TensorProto.FLOAT)
+        return output
 
 
 def ort_qlinear_conv_forward(x, x_scale, x_zero, w, w_scale, w_zero,
@@ -763,11 +800,7 @@ def qlinear_softmax_forward(x, x_scale, x_zero, y_scale, y_zero,
         # trace so later inputs are evaluated with their own quantization.
         if x_zero.dtype not in (torch.int8, torch.uint8) or y_zero.dtype != x_zero.dtype:
             raise ValueError("Tracing QLinearSoftmax requires matching INT8 or UINT8 zero points")
-        codes = x
-        if codes.dtype != x_zero.dtype:
-            limits = torch.iinfo(x_zero.dtype)
-            codes = torch.round(codes) if codes.is_floating_point() else codes.to(torch.int64)
-            codes = codes.clamp(limits.min, limits.max).to(x_zero.dtype)
+        codes = _as_quant_tensor(x, x_zero.dtype)
         exact = _TracedQLinearSoftmax.apply(
             codes, x_scale.float(), x_zero, y_scale.float(), y_zero, axis, opset).detach()
     else:
@@ -877,47 +910,44 @@ def quantize_linear_forward(x, scale, zero_point):
     return torch_quantize_linear_ste(x, scale, zero_point, qmin, qmax)
 
 
-def qgemm_forward(module, *inputs):
-    if len(inputs) >= 8:
-        return _qgemm_forward_quantized(module, *inputs)
-    return qgemm_forward_float(module, *inputs)
+def _qgemm_code_dtype(value, zero_point, direct, weight=False):
+    for tensor in (zero_point, value):
+        if tensor.dtype in (torch.uint8, torch.int8):
+            return tensor.dtype
+    if not direct or torch.jit.is_tracing():
+        raise ValueError("QGemm requires a typed integer operand or zero point to determine signedness")
+    dtype = _dtype_from_value_or_zero_point(value, zero_point, prefer_signed_float_weight=weight)
+    return torch.from_numpy(np.empty((), dtype=dtype)).dtype
 
 
-def _qgemm_forward_quantized(
-        module, a, a_scale, a_zero, b, b_scale, b_zero, *tail):
-    if module.has_bias:
-        bias, y_scale, y_zero = tail
-    else:
-        bias = empty_bias(a)
-        y_scale, y_zero = tail
-    qmin, qmax = quant_bound_tensors(y_zero, a)
-    exact = ort_qgemm_forward(
-        a, a_scale, a_zero, b, b_scale, b_zero, bias,
-        y_scale, y_zero, qmin, qmax,
+def qgemm_forward(module, a, a_scale, a_zero, b, b_scale, b_zero, bias, y_scale, y_zero):
+    surrogate = None
+    operands = (a, a_scale, a_zero, b, b_scale, b_zero, bias, y_scale, y_zero)
+    if torch.is_grad_enabled() and any(v is not None and v.requires_grad for v in operands):
+        a_float = as_float(a) - as_float(a_zero)
+        b_float = as_float(b)
+        if module.trans_a:
+            a_float = a_float.transpose(-1, -2)
+        if module.trans_b:
+            b_float = b_float.transpose(-1, -2)
+        # Per-column parameters index N in the logical K x N weight matrix.
+        accumulator = a_float @ (b_float - as_float(b_zero))
+        if bias is not None:
+            accumulator = accumulator + as_float(bias)
+        scale = (module.alpha * as_float(a_scale)) * as_float(b_scale)
+        if y_scale is not None:
+            scale = scale / as_float(y_scale if y_zero is None else y_scale.detach())
+        surrogate = accumulator * scale
+    direct = module.optional_inputs is None
+    a_dtype = _qgemm_code_dtype(a, a_zero, direct)
+    b_dtype = _qgemm_code_dtype(b, b_zero, direct, weight=True)
+    return _ORTQGemmOp.apply(
+        surrogate, _as_quant_tensor(a, a_dtype), a_scale.float(), _as_quant_tensor(a_zero, a_dtype),
+        _as_quant_tensor(b, b_dtype), b_scale.float(), _as_quant_tensor(b_zero, b_dtype),
+        None if bias is None else _as_quant_tensor(bias, torch.int32),
+        None if y_scale is None else y_scale.float(),
+        None if y_zero is None else _as_quant_tensor(y_zero, _qgemm_code_dtype(y_zero, y_zero, direct)),
         module.alpha, module.trans_a, module.trans_b)
-    if not a.requires_grad:
-        return exact
-    approx = qgemm_forward_float(
-        module, a, a_scale, a_zero, b, b_scale, b_zero, bias)
-    approx = ort_quantize(approx, y_scale, y_zero, quant_dtype(y_zero))
-    return exact.detach() + approx - approx.detach()
-
-
-def qgemm_forward_float(module, a, a_scale, a_zero, b, b_scale, b_zero,
-                        bias=None):
-    a_float = as_float(a) - as_float(a_zero).to(device=a.device)
-    b_float = as_float(b) - reshape_quant_param(
-        as_float(b_zero).to(device=b.device), b, axis=0)
-    if module.trans_a:
-        a_float = a_float.transpose(-1, -2)
-    if module.trans_b:
-        b_float = b_float.transpose(-1, -2)
-    y = module.alpha * torch.matmul(a_float, b_float)
-    if bias is not None and bias.numel() > 0:
-        y = y + as_float(bias).to(device=y.device)
-    return y * (
-        as_float(a_scale).to(device=y.device)
-        * as_float(b_scale).to(device=y.device))
 
 
 def qlinearconv_attrs(module, w):
@@ -1082,11 +1112,11 @@ def _ort_qlinear_matmul_session(a_dtype, b_dtype, y_dtype):
     return _ORT_QLINEAR_MATMUL_SESSIONS[key]
 
 
-def _ort_qgemm_session(a_dtype, b_dtype, y_dtype, bias_dtype,
+def _ort_qgemm_session(a_dtype, b_dtype, y_dtype, has_bias, has_y_scale,
                        alpha, trans_a, trans_b):
     key = (
         np.dtype(a_dtype), np.dtype(b_dtype), np.dtype(y_dtype),
-        None if bias_dtype is None else np.dtype(bias_dtype),
+        has_bias, has_y_scale,
         float(alpha), int(trans_a), int(trans_b))
     if key not in _ORT_QGEMM_SESSIONS:
         import onnxruntime as ort
@@ -1100,17 +1130,14 @@ def _ort_qgemm_session(a_dtype, b_dtype, y_dtype, bias_dtype,
             helper.make_tensor_value_info("b_scale", TensorProto.FLOAT, None),
             helper.make_tensor_value_info("b_zero", onnx_tensor_type(b_dtype), None),
         ]
-        if bias_dtype is not None:
-            inputs.append("bias")
-            graph_inputs.append(helper.make_tensor_value_info(
-                "bias", onnx_tensor_type(bias_dtype), None))
-        else:
-            inputs.append("")
-        inputs.extend(["y_scale", "y_zero"])
-        graph_inputs.extend([
-            helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, None),
-            helper.make_tensor_value_info("y_zero", onnx_tensor_type(y_dtype), None),
-        ])
+        for name, present, dtype in (
+            ("bias", has_bias, TensorProto.INT32),
+            ("y_scale", has_y_scale, TensorProto.FLOAT),
+            ("y_zero", y_dtype != np.float32, onnx_tensor_type(y_dtype)),
+        ):
+            inputs.append(name if present else "")
+            if present:
+                graph_inputs.append(helper.make_tensor_value_info(name, dtype, None))
         graph = helper.make_graph(
             [helper.make_node(
                 "QGemm", inputs, ["y"], name="qgemm", domain="com.microsoft",

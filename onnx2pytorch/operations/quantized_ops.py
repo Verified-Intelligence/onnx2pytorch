@@ -244,15 +244,38 @@ class QLinearMatMul(nn.Module):
 class QGemm(nn.Module):
     """ORT QGemm module for quantized and float-output forms."""
 
-    def __init__(self, alpha=1.0, trans_a=0, trans_b=0, has_bias=True):
+    def __init__(self, alpha=1.0, trans_a=0, trans_b=0, has_bias=True, optional_inputs=None):
         super().__init__()
         self.alpha = float(alpha)
         self.trans_a = int(trans_a)
         self.trans_b = int(trans_b)
         self.has_bias = bool(has_bias)
+        # ONNX slots 6, 7 and 8 independently select C, Y_scale and Y_zero_point.
+        self.optional_inputs = optional_inputs
+
+    def __setstate__(self, state):
+        if "optional_inputs" not in state:
+            raise RuntimeError("Reconvert the source ONNX model to recover its QGemm input slots")
+        super().__setstate__(state)
 
     def forward(self, *inputs):
-        return qgemm_forward(self, *inputs)
+        tail = inputs[6:]
+        if self.optional_inputs is not None:
+            if len(tail) != sum(self.optional_inputs):
+                tail = [tail[i] for i, present in enumerate(self.optional_inputs) if present]
+            provided = iter(tail)
+            bias, y_scale, y_zero = (
+                next(provided) if present else None for present in self.optional_inputs)
+        elif len(tail) == 2 and not self.has_bias:
+            # The direct module API also accepts a compact pair of quantization arguments.
+            bias = None
+            y_scale, y_zero = tail
+        else:
+            bias, y_scale, y_zero = tail + (None,) * (3 - len(tail))
+        if (self.optional_inputs is None and bias is not None
+                and not torch.jit.is_tracing() and bias.numel() == 0):
+            bias = None
+        return qgemm_forward(self, *inputs[:6], bias, y_scale, y_zero)
 
 
 class QLinearConv(nn.Module):
@@ -369,13 +392,12 @@ def _make_op(node, quirks):
     if op_type == "QLinearMatMul":
         return QLinearMatMul(mode=quirks.get("qlinearmatmul_mode"))
     if op_type == "QGemm":
-        has_bias = len(node.input) > 6 and node.input[6] != ""
-        _remove_empty_inputs(node)
+        optional_inputs = tuple(i < len(node.input) and bool(node.input[i]) for i in (6, 7, 8))
         return QGemm(
             alpha=_attr(node, "alpha", 1.0),
             trans_a=_attr(node, "transA", 0),
             trans_b=_attr(node, "transB", 0),
-            has_bias=has_bias)
+            has_bias=optional_inputs[0], optional_inputs=optional_inputs)
     if op_type == "QLinearConv":
         has_bias = len(node.input) > 8 and node.input[8] != ""
         _remove_empty_inputs(node)
