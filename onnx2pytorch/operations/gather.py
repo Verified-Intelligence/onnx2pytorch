@@ -9,12 +9,16 @@ class Gather(nn.Module):
         super().__init__()
 
     def forward(self, data: torch.Tensor, indices: torch.Tensor):
-        selection = self.selection + [indices.to(torch.int64)]
-
-        if indices.numel() == 1 and indices == -1:
-            indices = torch.tensor(data.shape[self.dim] - 1, device=data.device)
-
-        if indices.ndim == 0:
-            return torch.index_select(data, dim=self.dim, index=indices).select(self.dim, 0)
-
-        return torch.index_select(data, dim=self.dim, index=indices)
+        if indices.dtype not in (torch.int32, torch.int64):
+            raise TypeError("Gather indices must be INT32 or INT64")
+        # Index with a tensor on every path so tracers retain a runtime scalar.
+        scalar = indices.ndim == 0
+        if scalar:
+            indices = indices.reshape(1)
+        # Tensor indexing replaces the selected data axis with the index shape.
+        if self.dim < 0:
+            trailing = (slice(None),) * (-self.dim - 1)
+            result = data[(Ellipsis, indices, *trailing)]
+        else:
+            result = data[(*self.selection, indices)]
+        return result.select(self.dim, 0) if scalar else result
