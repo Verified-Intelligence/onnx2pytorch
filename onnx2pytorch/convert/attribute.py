@@ -188,6 +188,8 @@ def extract_attributes(node):
         elif attr.name == "broadcast":
             # Broadcasting should be supported by PyTorch (and onnx since version 7) by default
             pass
+        elif node.op_type == "CumSum" and attr.name in ("exclusive", "reverse"):
+            kwargs[attr.name] = bool(extract_attr_values(attr))
         elif node.op_type == "Resize":
             # These parameters are not used, warn in Resize operator
             kwargs[attr.name] = extract_attr_values(attr)
