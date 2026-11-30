@@ -169,6 +169,11 @@ class Reduce(nn.Module):
         # runtime axes must remain a tensor operand.
         self.axes_input = axes_input
 
+    def __setstate__(self, state):
+        if "noop_with_empty_axes" not in state or "axes_input" not in state:
+            raise RuntimeError("Reconvert the source ONNX model to restore the reduction's axes semantics.")
+        super().__setstate__(state)
+
     def forward(self, data, axes=None):
         if self.axes_input is None or axes is None:
             axes = self.axes

@@ -400,3 +400,24 @@ def test_quantized_mean_exports_fixed_axis_computation_to_opset_13():
     session = _export_reduction(model, (data,), 13, ["x"])
     actual, = session.run(None, {"x": data.numpy()})
     np.testing.assert_array_equal(actual, [[[2.], [5.]]])
+
+
+def test_serialized_quantized_reduction_requires_source_axes_semantics():
+    source = _reduction_model("ReduceMean", 18, "omitted", 1, False)
+    model = ConvertModel(source, quirks={"Quantized": {"enabled": True}})
+    data = torch.tensor([[[1., 3.], [2., 8.]]])
+    options = {"weights_only": False} if "weights_only" in inspect.signature(torch.load).parameters else {}
+
+    def reload():
+        stream = io.BytesIO()
+        torch.save(model, stream)
+        stream.seek(0)
+        return torch.load(stream, **options)
+
+    torch.testing.assert_close(reload()(data), data)
+    # The original cache format stored only the axes attribute and keepdims.
+    reduction = getattr(model, model.mapping["out"])
+    del reduction.noop_with_empty_axes
+    del reduction.axes_input
+    with pytest.raises(RuntimeError, match="source ONNX"):
+        reload()
