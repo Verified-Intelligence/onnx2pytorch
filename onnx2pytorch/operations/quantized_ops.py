@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import numpy as np
 import onnx
 import torch
@@ -241,6 +243,14 @@ class QLinearMatMul(nn.Module):
             y_scale, y_zero, quant_dtype(y_zero))
 
 
+class _QGemmOptionalInputs(NamedTuple):
+    """Source input slots retained in converted models and their serialized form."""
+
+    bias: bool
+    output_scale: bool
+    output_zero_point: bool
+
+
 class QGemm(nn.Module):
     """ORT QGemm module for quantized and float-output forms."""
 
@@ -392,12 +402,13 @@ def _make_op(node, quirks):
     if op_type == "QLinearMatMul":
         return QLinearMatMul(mode=quirks.get("qlinearmatmul_mode"))
     if op_type == "QGemm":
-        optional_inputs = tuple(i < len(node.input) and bool(node.input[i]) for i in (6, 7, 8))
+        optional_inputs = _QGemmOptionalInputs(*(
+            i < len(node.input) and bool(node.input[i]) for i in (6, 7, 8)))
         return QGemm(
             alpha=_attr(node, "alpha", 1.0),
             trans_a=_attr(node, "transA", 0),
             trans_b=_attr(node, "transB", 0),
-            has_bias=optional_inputs[0], optional_inputs=optional_inputs)
+            has_bias=optional_inputs.bias, optional_inputs=optional_inputs)
     if op_type == "QLinearConv":
         has_bias = len(node.input) > 8 and node.input[8] != ""
         _remove_empty_inputs(node)
