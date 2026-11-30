@@ -289,14 +289,21 @@ class QLinearConv(nn.Module):
 class QLinearSoftmax(nn.Module):
     """ORT QLinearSoftmax module with exact forward and surrogate gradients."""
 
-    def __init__(self, axis=-1):
+    def __init__(self, axis=-1, opset=13):
         super().__init__()
         self.axis = int(axis)
+        self.opset = int(opset)
+
+    def __setstate__(self, state):
+        # A cached wrapper needs the source version to recover its normalization groups.
+        if "opset" not in state:
+            raise ValueError("Reconvert the source ONNX model to recover the QLinearSoftmax opset")
+        super().__setstate__(state)
 
     def forward(self, x, x_scale, x_zero, y_scale, y_zero):
         return qlinear_softmax_forward(
             x, x_scale, x_zero, y_scale, y_zero,
-            quant_dtype(y_zero), self.axis)
+            quant_dtype(y_zero), self.axis, self.opset)
 
 
 class BiasGelu(nn.Module):
@@ -381,7 +388,10 @@ def _make_op(node, quirks):
             has_bias=has_bias,
             grad_mode=quirks.get("qlinearconv_grad_mode"))
     if op_type == "QLinearSoftmax":
-        return QLinearSoftmax(axis=_attr(node, "axis", -1))
+        opset = _attr(node, "opset")
+        if opset is None:
+            raise ValueError("QLinearSoftmax requires its source Softmax opset")
+        return QLinearSoftmax(axis=_attr(node, "axis", -1), opset=opset)
     if op_type == "BiasGelu":
         return BiasGelu()
     if op_type == "LayerNormalization":

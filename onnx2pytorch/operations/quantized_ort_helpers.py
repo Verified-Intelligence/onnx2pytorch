@@ -286,11 +286,11 @@ def ort_qlinear_conv_forward(x, x_scale, x_zero, w, w_scale, w_zero,
 
 
 def ort_qlinear_softmax_forward(x, x_scale, x_zero, y_scale, y_zero,
-                                qmin, qmax, axis):
+                                qmin, qmax, axis, opset=13):
     x_dtype = _dtype_from_value_or_zero_point(x, x_zero)
     y_dtype = dtype_from_zero_point(y_zero, qmin, qmax)
     axis = _as_int(axis)
-    session = _ort_qlinear_softmax_session(x_dtype, y_dtype, axis)
+    session = _ort_qlinear_softmax_session(x_dtype, y_dtype, axis, opset)
     y = session.run(None, {
         "x": as_quant_numpy(x, x_dtype),
         "x_scale": _as_float_numpy(x_scale),
@@ -740,21 +740,52 @@ def qlinear_matmul_forward(module, a, a_scale, a_zero, b, b_scale, b_zero,
     return exact.detach() + approx - approx.detach()
 
 
+class _TracedQLinearSoftmax(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, x_scale, x_zero, y_scale, y_zero, axis, opset):
+        qmin, qmax = quant_bounds(quant_dtype(y_zero))
+        return ort_qlinear_softmax_forward(
+            x, x_scale, x_zero, y_scale, y_zero, qmin, qmax, axis, opset)
+
+    @staticmethod
+    def symbolic(g, x, x_scale, x_zero, y_scale, y_zero, axis, opset):
+        codes = g.op("com.microsoft::QLinearSoftmax", x, x_scale, x_zero,
+                     y_scale, y_zero, axis_i=axis, opset_i=opset).setType(x.type())
+        # The converted module returns integer codes in a floating tensor.
+        return g.op("Cast", codes, to_i=TensorProto.FLOAT)
+
+
 def qlinear_softmax_forward(x, x_scale, x_zero, y_scale, y_zero,
-                            y_dtype, axis):
-    qmin, qmax = quant_bounds(np.dtype(y_dtype))
-    dtype = as_float(x).dtype
-    qmin = torch.as_tensor(qmin, device=x.device, dtype=dtype)
-    qmax = torch.as_tensor(qmax, device=x.device, dtype=dtype)
-    exact = ort_qlinear_softmax_forward(
-        x, x_scale, x_zero, y_scale, y_zero, qmin, qmax, int(axis))
+                            y_dtype, axis, opset=13):
+    axis, opset = int(axis), int(opset)
+    if torch.jit.is_tracing():
+        # ORT reads NumPy arrays. Keep all five tensor operands live in the
+        # trace so later inputs are evaluated with their own quantization.
+        if x_zero.dtype not in (torch.int8, torch.uint8) or y_zero.dtype != x_zero.dtype:
+            raise ValueError("Tracing QLinearSoftmax requires matching INT8 or UINT8 zero points")
+        codes = x
+        if codes.dtype != x_zero.dtype:
+            limits = torch.iinfo(x_zero.dtype)
+            codes = torch.round(codes) if codes.is_floating_point() else codes.to(torch.int64)
+            codes = codes.clamp(limits.min, limits.max).to(x_zero.dtype)
+        exact = _TracedQLinearSoftmax.apply(
+            codes, x_scale.float(), x_zero, y_scale.float(), y_zero, axis, opset).detach()
+    else:
+        qmin, qmax = quant_bounds(np.dtype(y_dtype))
+        exact = ort_qlinear_softmax_forward(
+            x, x_scale, x_zero, y_scale, y_zero, qmin, qmax, axis, opset)
     if not x.requires_grad or not torch.is_grad_enabled():
         return exact
     dtype = torch.get_default_dtype()
     x_float = (
         x.to(dtype=dtype) - x_zero.to(device=x.device, dtype=dtype)
     ) * x_scale.to(device=x.device, dtype=dtype)
-    y = F.softmax(x_float, dim=int(axis))
+    # Source Softmax before opset 13 normalizes one group across the
+    # specified axis and all following dimensions.
+    if opset < 13:
+        y = F.softmax(x_float.flatten(start_dim=axis), dim=-1).reshape_as(x_float)
+    else:
+        y = F.softmax(x_float, dim=axis)
     approx = ort_quantize(y, y_scale, y_zero, y_dtype)
     return exact.detach() + approx - approx.detach()
 
@@ -1149,8 +1180,8 @@ def _ort_qlinear_conv_session(x_dtype, w_dtype, y_dtype, bias_dtype, rank,
     return _ORT_QLINEAR_CONV_SESSIONS[key]
 
 
-def _ort_qlinear_softmax_session(x_dtype, y_dtype, axis):
-    key = (np.dtype(x_dtype), np.dtype(y_dtype), int(axis))
+def _ort_qlinear_softmax_session(x_dtype, y_dtype, axis, opset=13):
+    key = (np.dtype(x_dtype), np.dtype(y_dtype), int(axis), int(opset))
     if key not in _ORT_QLINEAR_SOFTMAX_SESSIONS:
         import onnxruntime as ort
 
@@ -1161,7 +1192,7 @@ def _ort_qlinear_softmax_session(x_dtype, y_dtype, axis):
                 ["y"],
                 name="qlinear_softmax",
                 domain="com.microsoft",
-                opset=13,
+                opset=int(opset),
                 axis=int(axis))],
             "abcrown_ort_qlinear_softmax",
             [

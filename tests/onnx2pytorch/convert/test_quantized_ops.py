@@ -1,8 +1,14 @@
 import importlib.util
+import inspect
+import io
+import pickle
 
 import onnx
+import onnxruntime as ort
+import pytest
 import torch
 
+from onnx2pytorch import ConvertModel
 from onnx2pytorch.convert.operations import convert_operations
 from onnx2pytorch.operations.add import Add
 
@@ -47,6 +53,85 @@ def test_quantized_ops_are_enabled_by_explicit_quirk():
     op = _converted_op(node, {"Quantized": {"enabled": True}})
 
     assert isinstance(op, BroadcastAdd)
+
+
+def test_qlinearsoftmax_uses_source_groups_for_values_and_gradients():
+    zero = torch.tensor(0, dtype=torch.uint8)
+    in_scale, out_scale = torch.tensor(1.), torch.tensor(.25)
+    # Uniform logits give one code per group of four or two codes per group
+    # of two. Only logits in the selected output's group receive a gradient.
+    for version, axis, code, derivatives in (
+        (11, 1, 1, [.75, -.25, -.25, -.25]),
+        (13, 1, 2, [1., 0., -1., 0.]),
+        (11, 1, 1, [.75, -.25, -.25, -.25]),
+        (12, -2, 1, [.75, -.25, -.25, -.25]),
+        (11, None, 2, [1., -1., 0., 0.]),
+        (13, None, 2, [1., -1., 0., 0.]),
+    ):
+        attrs = {"opset": version}
+        if axis is not None:
+            attrs["axis"] = axis
+        node = onnx.helper.make_node(
+            "QLinearSoftmax", ["x", "xs", "xz", "ys", "yz"], ["y"],
+            domain="com.microsoft", **attrs)
+        op = _converted_op(node, {"Quantized": {"enabled": True}})
+        x = torch.zeros(1, 2, 2, requires_grad=True)
+        y = op(x, in_scale, zero, out_scale, zero)
+        torch.testing.assert_close(y, torch.full_like(x, code))
+        gradient, = torch.autograd.grad(y[0, 0, 0], x)
+        torch.testing.assert_close(gradient, x.new_tensor(derivatives).view_as(x))
+
+
+@pytest.mark.parametrize("version,expected", [(11, 1.), (13, 2.)])
+def test_qlinearsoftmax_replays_changed_inputs_after_export(version, expected):
+    helper, tensor = onnx.helper, onnx.TensorProto
+    names = ["x", "xs", "xz", "ys", "yz"]
+    inputs = [helper.make_tensor_value_info("x", tensor.INT8, [1, 2, 2])]
+    inputs += [helper.make_tensor_value_info(name, dtype, []) for name, dtype in
+               zip(names[1:], [tensor.FLOAT, tensor.INT8, tensor.FLOAT, tensor.INT8])]
+    nodes = [helper.make_node("QLinearSoftmax", names, ["codes"], domain="com.microsoft",
+                              axis=1, opset=version),
+             helper.make_node("Cast", ["codes"], ["y"], to=tensor.FLOAT)]
+    out = helper.make_tensor_value_info("y", tensor.FLOAT, [1, 2, 2])
+    source = helper.make_model(helper.make_graph(nodes, "qsoftmax", inputs, [out]),
+                               opset_imports=[helper.make_opsetid("", 13),
+                                              helper.make_opsetid("com.microsoft", 1)],
+                               ir_version=9)
+    converted = ConvertModel(source, quirks={"Quantized": {"enabled": True}})
+    zero = torch.tensor(0, dtype=torch.int8)
+    x = torch.zeros(1, 2, 2, dtype=torch.int8)
+    args = (x, torch.tensor(1.), zero, torch.tensor(.25), zero)
+    torch.testing.assert_close(converted(*args), torch.full_like(x, expected, dtype=torch.float))
+    traced = torch.jit.trace(converted, args)
+    stream = io.BytesIO()
+    options = {"dynamo": False} if "dynamo" in inspect.signature(torch.onnx.export).parameters else {}
+    torch.onnx.export(converted, args, stream, input_names=names, opset_version=13, **options)
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+    original = ort.InferenceSession(source.SerializeToString(), opts, providers=["CPUExecutionProvider"])
+    exported = ort.InferenceSession(stream.getvalue(), opts, providers=["CPUExecutionProvider"])
+    changed = (torch.tensor([[[6, -2], [-2, -2]]], dtype=torch.int8),
+               torch.tensor(.5), zero, torch.tensor(.125), torch.tensor(-4, dtype=torch.int8))
+    for values in (args, changed):
+        feeds = {name: value.numpy() for name, value in zip(names, values)}
+        reference = torch.from_numpy(original.run(None, feeds)[0])
+        torch.testing.assert_close(traced(*values), reference)
+        torch.testing.assert_close(torch.from_numpy(exported.run(None, feeds)[0]), reference)
+
+
+def test_qlinearsoftmax_cache_requires_a_source_opset():
+    from onnx2pytorch.operations.quantized_ops import QLinearSoftmax
+
+    op = QLinearSoftmax(axis=1, opset=11)
+    x = torch.zeros(1, 2, 2)
+    zero = torch.tensor(0, dtype=torch.uint8)
+    restored = pickle.loads(pickle.dumps(op))
+    torch.testing.assert_close(restored(x, torch.tensor(1.), zero, torch.tensor(.25), zero),
+                               torch.ones_like(x))
+    # Earlier whole-model caches stored only the axis on this wrapper.
+    del op.opset
+    with pytest.raises(ValueError, match="source ONNX"):
+        pickle.loads(pickle.dumps(op))
 
 
 def test_qlinearconv_policy_comes_from_explicit_quirks():
