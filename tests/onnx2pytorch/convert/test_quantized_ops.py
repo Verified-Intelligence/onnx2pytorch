@@ -469,6 +469,25 @@ def test_qgemm_direct_quantized_calls_retain_activation_gradients():
         torch.testing.assert_close(grad, torch.tensor([[4.5, 7.]]))
 
 
+def test_qgemm_direct_float_inputs_and_empty_quantized_bias():
+    from onnx2pytorch.operations.quantized_ops import QGemm
+    from onnx2pytorch.operations.quantized_ort_helpers import ort_qgemm_forward
+
+    scale = torch.tensor(1.)
+    zero = torch.tensor(0, dtype=torch.uint8)
+    a = torch.tensor([[.5]], requires_grad=True)
+    for b in (torch.tensor([[200]], dtype=torch.uint8), torch.tensor([[200.]])):
+        result = QGemm()(a, scale, zero, b, scale, zero)
+        torch.testing.assert_close(result, torch.tensor([[100.]]))
+        grad, = torch.autograd.grad(result.sum(), a)
+        torch.testing.assert_close(grad, torch.tensor([[200.]]))
+
+    codes = torch.tensor([[1]], dtype=torch.uint8)
+    result = ort_qgemm_forward(codes, scale, zero, codes, scale, zero, torch.empty(0),
+                               scale, zero, 0, 255, 1., 0, 0)
+    torch.testing.assert_close(result, torch.tensor([[1.]]))
+
+
 def test_qgemm_cache_requires_original_optional_slots():
     source, feeds = _qgemm_model(False, True, False)
     model = ConvertModel(source, experimental=True, quirks={"Quantized": {"enabled": True}})

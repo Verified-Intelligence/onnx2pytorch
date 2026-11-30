@@ -233,7 +233,10 @@ def ort_qlinear_matmul_forward(a, a_scale, a_zero, b, b_scale, b_zero,
 
 
 def ort_qgemm_forward(a, a_scale, a_zero, b, b_scale, b_zero, bias,
-                      y_scale, y_zero, qmin, qmax, alpha, trans_a, trans_b):
+                      y_scale, y_zero, qmin, qmax, alpha, trans_a, trans_b,
+                      *, empty_bias_is_absent=True):
+    if empty_bias_is_absent and _is_empty_tensor(bias):
+        bias = None
     a_dtype = _dtype_from_value_or_zero_point(a, a_zero)
     b_dtype = _dtype_from_value_or_zero_point(b, b_zero, prefer_signed_float_weight=True)
     y_dtype = np.dtype(np.float32) if y_zero is None else dtype_from_zero_point(y_zero, qmin, qmax)
@@ -259,7 +262,8 @@ class _ORTQGemmOp(torch.autograd.Function):
     def forward(ctx, surrogate, a, a_scale, a_zero, b, b_scale, b_zero,
                 bias, y_scale, y_zero, alpha, trans_a, trans_b):
         return ort_qgemm_forward(a, a_scale, a_zero, b, b_scale, b_zero, bias,
-                                 y_scale, y_zero, None, None, alpha, trans_a, trans_b)
+                                 y_scale, y_zero, None, None, alpha, trans_a, trans_b,
+                                 empty_bias_is_absent=False)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -921,24 +925,30 @@ def _qgemm_code_dtype(value, zero_point, direct, weight=False):
 
 
 def qgemm_forward(module, a, a_scale, a_zero, b, b_scale, b_zero, bias, y_scale, y_zero):
+    direct = module.optional_inputs is None
+    # Direct FLOAT-output modules also accept continuous matrix and bias operands.
+    real_inputs = direct and y_zero is None and any(
+        v is not None and v.is_floating_point() for v in (a, b, bias))
     surrogate = None
     operands = (a, a_scale, a_zero, b, b_scale, b_zero, bias, y_scale, y_zero)
-    if torch.is_grad_enabled() and any(v is not None and v.requires_grad for v in operands):
-        a_float = as_float(a) - as_float(a_zero)
+    if real_inputs or (torch.is_grad_enabled() and any(
+            v is not None and v.requires_grad for v in operands)):
+        a_float = as_float(a) - as_float(a_zero).to(a.device)
         b_float = as_float(b)
         if module.trans_a:
             a_float = a_float.transpose(-1, -2)
         if module.trans_b:
             b_float = b_float.transpose(-1, -2)
         # Per-column parameters index N in the logical K x N weight matrix.
-        accumulator = a_float @ (b_float - as_float(b_zero))
+        accumulator = a_float @ (b_float - as_float(b_zero).to(b.device))
         if bias is not None:
-            accumulator = accumulator + as_float(bias)
-        scale = (module.alpha * as_float(a_scale)) * as_float(b_scale)
+            accumulator = accumulator + as_float(bias).to(a.device)
+        scale = (module.alpha * as_float(a_scale).to(a.device)) * as_float(b_scale).to(a.device)
         if y_scale is not None:
-            scale = scale / as_float(y_scale if y_zero is None else y_scale.detach())
+            scale = scale / as_float(y_scale if y_zero is None else y_scale.detach()).to(a.device)
         surrogate = accumulator * scale
-    direct = module.optional_inputs is None
+        if real_inputs:
+            return surrogate
     a_dtype = _qgemm_code_dtype(a, a_zero, direct)
     b_dtype = _qgemm_code_dtype(b, b_zero, direct, weight=True)
     return _ORTQGemmOp.apply(
