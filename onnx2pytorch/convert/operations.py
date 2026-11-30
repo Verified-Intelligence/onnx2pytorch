@@ -154,6 +154,16 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
             op = nn.Identity()
         elif node.op_type == "InstanceNormalization":
             op = convert_instance_norm_layer(node, params=params)
+        elif node.op_type == "IsInf":
+            flags = {attr.name: attr.i for attr in node.attribute}
+            negative = flags.get("detect_negative", 1)
+            positive = flags.get("detect_positive", 1)
+            if negative and positive:
+                op = torch.isinf
+            elif negative or positive:
+                op = partial(torch.eq, other=float("-inf") if negative else float("inf"))
+            else:
+                op = partial(torch.zeros_like, dtype=torch.bool)
         elif node.op_type == "LeakyRelu":
             op = nn.LeakyReLU(**extract_attributes(node), inplace=True)
         elif node.op_type == "Less":
