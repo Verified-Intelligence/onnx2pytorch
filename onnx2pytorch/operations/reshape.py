@@ -33,17 +33,22 @@ class Reshape(Operator):
 
     def forward(self, input: torch.Tensor, shape=None):
         shape = shape if shape is not None else self.shape
+        if not isinstance(shape, torch.Tensor):
+            shape = torch.as_tensor(shape)
         if shape[0] == 1 and len(shape) in [2, 3, 4, 5] and self.quirks.get("fix_batch_size") is True:
             incomplete_indices = (shape == -1).nonzero()
+            # Each call adapts a local dimension list. Other nodes can read the source shape.
+            batch_shape = list(shape)
             assert incomplete_indices.numel() <= 1, "at most one dimension can be -1 in reshape"
-            if incomplete_indices.numel() == 1 and shape[0] != -1:
+            if incomplete_indices.numel() == 1:
                 # Have a -1 shape not at the batch dimension.
                 incomplete_loc = incomplete_indices[0, 0].item()
                 # Need to compute the actual shape if we already have a -1.
-                incomplete_shape = -1 * torch.prod(shape[1:])
+                incomplete_shape = -prod(batch_shape[1:])
                 inferred_shape = prod(input.shape[1:]) // incomplete_shape
-                shape[incomplete_loc] = inferred_shape
-            shape[0] = -1
+                batch_shape[incomplete_loc] = inferred_shape
+            batch_shape[0] = -1
+            shape = batch_shape
             if self.initial_input_shape is None:
                 print("Enabling quirks for Reshape operation: fix the first " "dimension shape to be -1 to support batchsize != 1.")
                 print(f"input shape {input.shape}, new shape is {shape}.")
