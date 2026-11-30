@@ -3,6 +3,7 @@ import inspect
 import io
 import pickle
 
+import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
@@ -363,3 +364,144 @@ def test_quantized_ops_file_only_exposes_wrappers_and_factory_helpers():
 
     for name in forbidden:
         assert not hasattr(quantized_ops, name)
+
+
+def _qgemm_model(bias, output_scale, output_zero, transpose=False):
+    a = np.array([[128, 133, 131], [140, 109, 125]], dtype=np.uint8)
+    b = np.array([[4, 17], [14, 3], [-17, -3]], dtype=np.int8)
+    fields = [
+        ("a", a.T.copy() if transpose else a),
+        ("a_scale", np.array(.5, dtype=np.float32)),
+        ("a_zero", np.array(128, dtype=np.uint8)),
+        ("b", b.T.copy() if transpose else b),
+        ("b_scale", np.array([.25, .125], dtype=np.float32)),
+        ("b_zero", np.array([-2, 4], dtype=np.int8)),
+        ("bias", np.array([20, -11], dtype=np.int32) if bias else None),
+        ("y_scale", np.array(.5, dtype=np.float32) if output_scale else None),
+        ("y_zero", np.array(112, dtype=np.uint8) if output_zero else None),
+    ]
+    names = [name if value is not None else "" for name, value in fields]
+    node = onnx.helper.make_node("QGemm", names, ["y"], domain="com.microsoft",
+                                 alpha=-.5, transA=int(transpose), transB=int(transpose))
+    arrays = {name: value for name, value in fields if value is not None}
+    tensors = {name: onnx.numpy_helper.from_array(value, name) for name, value in arrays.items()}
+    # Both graph feeds and initializers can occupy each optional slot.
+    feeds = {name: value for name, value in arrays.items() if name in ("a", "bias", "y_scale", "y_zero")}
+    graph = onnx.helper.make_graph(
+        [node], "qgemm",
+        [onnx.helper.make_tensor_value_info(k, tensors[k].data_type, list(value.shape))
+         for k, value in feeds.items()],
+        [onnx.helper.make_tensor_value_info(
+            "y", onnx.TensorProto.UINT8 if output_zero else onnx.TensorProto.FLOAT, [2, 2])],
+        [tensor for name, tensor in tensors.items() if name not in feeds])
+    source = onnx.helper.make_model(graph, ir_version=9, opset_imports=[
+        onnx.helper.make_opsetid("", 14), onnx.helper.make_opsetid("com.microsoft", 1)])
+    return source, feeds
+
+
+def _qgemm_session(data):
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = options.inter_op_num_threads = 1
+    return ort.InferenceSession(data, sess_options=options, providers=["CPUExecutionProvider"])
+
+
+@pytest.mark.parametrize("bias,output_scale,output_zero", [
+    (False, False, False), (False, True, False), (False, False, True), (False, True, True),
+    (True, False, False), (True, True, False), (True, False, True), (True, True, True),
+])
+def test_qgemm_preserves_source_operands_and_runtime_values(bias, output_scale, output_zero):
+    source, feeds = _qgemm_model(bias, output_scale, output_zero, transpose=bias)
+    saved = source.SerializeToString()
+    model = ConvertModel(source, experimental=True, quirks={"Quantized": {"enabled": True}})
+    assert source.SerializeToString() == saved
+    original = _qgemm_session(saved)
+    values = dict(feeds)
+    values.update({t.name: onnx.numpy_helper.to_array(t).copy() for t in source.graph.initializer})
+    compact = tuple(torch.from_numpy(values[key]) for key in source.graph.node[0].input if key)
+    operator = getattr(model, model.mapping["y"])
+    np.testing.assert_array_equal(operator(*compact).numpy(), original.run(None, feeds)[0])
+    args = tuple(torch.from_numpy(v) for v in feeds.values())
+    traced = torch.jit.trace(model, args, check_trace=False)
+    stream = io.BytesIO()
+    options = {"dynamo": False} if "dynamo" in inspect.signature(torch.onnx.export).parameters else {}
+    torch.onnx.export(model, args, stream, input_names=list(feeds), opset_version=14, **options)
+    exported = _qgemm_session(stream.getvalue())
+    for delta in (0, 1):
+        values = {k: np.asarray(v + np.array(delta, dtype=v.dtype)) for k, v in feeds.items()}
+        args = tuple(torch.from_numpy(v) for v in values.values())
+        expected, = original.run(None, values)
+        np.testing.assert_array_equal(model(*args).detach().numpy(), expected)
+        np.testing.assert_array_equal(traced(*args).detach().numpy(), expected)
+        np.testing.assert_array_equal(exported.run(None, values)[0], expected)
+
+
+def test_qgemm_accumulates_integer_codes_before_scaling():
+    from onnx2pytorch.operations.quantized_ops import QGemm
+
+    # The exact dot plus bias wraps at the signed 32-bit accumulator boundary.
+    k = 131073
+    a = torch.full((1, k), 255, dtype=torch.uint8)
+    b = torch.full((k, 1), 127, dtype=torch.int8)
+    result = QGemm(alpha=2.0)(
+        a, torch.tensor(.5), torch.tensor(0, dtype=a.dtype),
+        b, torch.tensor(.25), torch.tensor(0, dtype=b.dtype), torch.tensor([11], dtype=torch.int32))
+    accumulator = 255 * 127 * k + 11 - 2**32
+    expected = torch.tensor([[accumulator]], dtype=torch.float32) * .25
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def test_qgemm_direct_quantized_calls_retain_activation_gradients():
+    from onnx2pytorch.operations.quantized_ops import QGemm
+
+    a = torch.tensor([[3., 5.]], requires_grad=True)
+    common = (a, torch.tensor(.5), torch.tensor(1, dtype=torch.uint8),
+              torch.tensor([[5, 1], [7, 2]], dtype=torch.int8),
+              torch.tensor([.5, .25]), torch.tensor([1, 0], dtype=torch.int8))
+    scale, zero = torch.tensor(.5), torch.tensor(6, dtype=torch.uint8)
+    for has_bias, tail, expected in (
+        (False, (scale, zero), [38., 11.]),
+        (True, (torch.empty(0), scale, zero), [38., 11.]),
+        (True, (torch.tensor([2, 4], dtype=torch.int32), scale, zero), [40., 13.]),
+    ):
+        output = QGemm(alpha=2., has_bias=has_bias)(*common, *tail)
+        torch.testing.assert_close(output, torch.tensor([expected]))
+        grad, = torch.autograd.grad(output.sum(), a)
+        torch.testing.assert_close(grad, torch.tensor([[4.5, 7.]]))
+
+
+def test_qgemm_direct_float_inputs_and_empty_quantized_bias():
+    from onnx2pytorch.operations.quantized_ops import QGemm
+    from onnx2pytorch.operations.quantized_ort_helpers import ort_qgemm_forward
+
+    scale = torch.tensor(1.)
+    zero = torch.tensor(0, dtype=torch.uint8)
+    a = torch.tensor([[.5]], requires_grad=True)
+    for b in (torch.tensor([[200]], dtype=torch.uint8), torch.tensor([[200.]])):
+        result = QGemm()(a, scale, zero, b, scale, zero)
+        torch.testing.assert_close(result, torch.tensor([[100.]]))
+        grad, = torch.autograd.grad(result.sum(), a)
+        torch.testing.assert_close(grad, torch.tensor([[200.]]))
+
+    codes = torch.tensor([[1]], dtype=torch.uint8)
+    result = ort_qgemm_forward(codes, scale, zero, codes, scale, zero, torch.empty(0),
+                               scale, zero, 0, 255, 1., 0, 0)
+    torch.testing.assert_close(result, torch.tensor([[1.]]))
+
+
+def test_qgemm_cache_requires_original_optional_slots():
+    source, feeds = _qgemm_model(False, True, False)
+    model = ConvertModel(source, experimental=True, quirks={"Quantized": {"enabled": True}})
+    args = tuple(torch.from_numpy(v) for v in feeds.values())
+    options = {"weights_only": False} if "weights_only" in inspect.signature(torch.load).parameters else {}
+
+    def reload():
+        stream = io.BytesIO()
+        torch.save(model, stream)
+        stream.seek(0)
+        return torch.load(stream, **options)
+
+    torch.testing.assert_close(reload()(*args), model(*args))
+    # Legacy conversion compacted optional slots before serializing the graph.
+    del getattr(model, model.mapping["y"]).optional_inputs
+    with pytest.raises(RuntimeError, match="source ONNX"):
+        reload()
