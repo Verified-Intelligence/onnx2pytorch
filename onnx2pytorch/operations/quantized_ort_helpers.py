@@ -442,11 +442,13 @@ def ort_softmax(x, axis):
     return _ORTSoftmaxOp.apply(x, int(axis))
 
 
-def _normalize_axes(axes, ndim):
-    if axes is None:
-        return tuple(range(ndim))
-    axes = tuple(to_int_list(axes))
-    return tuple(axis if axis >= 0 else axis + ndim for axis in axes)
+def _normalize_axes(axes, ndim, noop_with_empty_axes=False):
+    axes = to_int_list(axes)
+    if not axes:
+        return () if noop_with_empty_axes else tuple(range(ndim))
+    if any(axis < -ndim or axis >= ndim for axis in axes):
+        raise IndexError(f"Reduction axes {axes} are outside the rank {ndim}")
+    return tuple(dict.fromkeys(axis % ndim for axis in axes))
 
 
 def _ort_reduce_session(op_type, axes, keepdims):
@@ -503,8 +505,10 @@ class _ORTReduceOp(torch.autograd.Function):
         return grad, None, None, None
 
 
-def ort_reduce(op_type, x, axes, keepdims):
-    normalized_axes = _normalize_axes(axes, x.ndim)
+def ort_reduce(op_type, x, axes, keepdims, noop_with_empty_axes=False):
+    normalized_axes = _normalize_axes(axes, x.ndim, noop_with_empty_axes)
+    if not normalized_axes:
+        return x
     if torch.jit.is_tracing() or x.dtype != torch.float32:
         dim = tuple(normalized_axes)
         if op_type == "ReduceMean":

@@ -157,15 +157,19 @@ class Slice(nn.Module):
 class Reduce(nn.Module):
     """ORT ReduceMean/ReduceSum module with analytic gradients."""
 
-    def __init__(self, op_type, axes=None, keepdims=1):
+    def __init__(self, op_type, axes=None, keepdims=1, noop_with_empty_axes=False,
+                 has_axes_input=True):
         super().__init__()
         self.op_type = op_type
         self.axes = None if axes is None else [int(v) for v in axes]
         self.keepdims = bool(keepdims)
+        self.noop_with_empty_axes = bool(noop_with_empty_axes)
+        self.has_axes_input = has_axes_input
 
     def forward(self, data, axes=None):
-        axes = to_int_list(axes) if axes is not None else self.axes
-        return ort_reduce(self.op_type, data, axes, self.keepdims)
+        if not self.has_axes_input or axes is None:
+            axes = self.axes
+        return ort_reduce(self.op_type, data, axes, self.keepdims, self.noop_with_empty_axes)
 
 
 class Erf(nn.Module):
@@ -350,7 +354,9 @@ def _make_op(node, quirks):
         return Reduce(
             op_type,
             axes=_attr(node, "axes", None),
-            keepdims=_attr(node, "keepdims", 1))
+            keepdims=_attr(node, "keepdims", 1),
+            noop_with_empty_axes=_attr(node, "noop_with_empty_axes", 0),
+            has_axes_input=len(node.input) > 1 and bool(node.input[1]))
     if op_type == "GlobalAveragePool":
         return GlobalAveragePool()
     if op_type == "QuantizeLinear":
