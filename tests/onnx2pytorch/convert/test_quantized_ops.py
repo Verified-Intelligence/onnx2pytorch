@@ -1,6 +1,10 @@
 import importlib.util
+import inspect
+import io
 
+import numpy as np
 import onnx
+import onnxruntime as ort
 import pytest
 import torch
 
@@ -291,7 +295,10 @@ def _reduction_model(op, opset, axes, noop, keepdims):
     attrs = {"keepdims": int(keepdims)}
     if noop is not None:
         attrs["noop_with_empty_axes"] = noop
-    if axes == "placeholder":
+    if axes == "runtime":
+        inputs.append(helper.make_tensor_value_info("axes", tensor.INT64, ["axis_count"]))
+        names.append("axes")
+    elif axes == "placeholder":
         names.append("")
     elif axes in ("empty", "last") and not (op == "ReduceMean" and opset < 18):
         values = [] if axes == "empty" else [-1]
@@ -343,3 +350,53 @@ def test_quantized_reduction_preserves_empty_and_nonempty_axes(op, opset, axes, 
         torch.testing.assert_close(result, expected)
         gradient, = torch.autograd.grad(result.sum(), data)
         torch.testing.assert_close(gradient, torch.full_like(data, 1 / divisor))
+
+
+def _cpu_session(serialized):
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = options.inter_op_num_threads = 1
+    return ort.InferenceSession(serialized, options, providers=["CPUExecutionProvider"])
+
+
+def _export_reduction(model, args, opset, names, dynamic_axes=None):
+    output = io.BytesIO()
+    options = {"dynamo": False} if "dynamo" in inspect.signature(torch.onnx.export).parameters else {}
+    torch.onnx.export(model, args, output, input_names=names, opset_version=opset,
+                      dynamic_axes=dynamic_axes, **options)
+    return _cpu_session(output.getvalue())
+
+
+@pytest.mark.parametrize("noop", [0, 1])
+def test_quantized_mean_keeps_runtime_axes_on_reexport(noop):
+    source = _reduction_model("ReduceMean", 18, "runtime", noop, True)
+    if noop:
+        # The axes remain runtime data after an upstream operator.
+        source.graph.node[0].input[1] = "indices"
+        source.graph.node.insert(0, onnx.helper.make_node("Identity", ["axes"], ["indices"]))
+    model = ConvertModel(source, quirks={"Quantized": {"enabled": True}})
+    data = torch.tensor([[[1., 3.], [2., 8.]]])
+    args = (data, torch.tensor([2]))
+    traced = torch.jit.trace(model, args)
+    original = _cpu_session(source.SerializeToString())
+    exported = _export_reduction(model, args, 18, ["x", "axes"], {"axes": {0: "axis_count"}})
+    for indices in ([2], [1], [], [-1], [0, 2], [-1, 2]):
+        axes = torch.tensor(indices, dtype=torch.int64)
+        feeds = {"x": data.numpy(), "axes": axes.numpy()}
+        expected = original.run(None, feeds)[0]
+        np.testing.assert_array_equal(model(data, axes).numpy(), expected)
+        np.testing.assert_array_equal(traced(data, axes).numpy(), expected)
+        np.testing.assert_array_equal(exported.run(None, feeds)[0], expected)
+
+
+def test_quantized_mean_exports_fixed_axis_computation_to_opset_13():
+    source = _reduction_model("ReduceMean", 18, "last", 1, True)
+    source.graph.initializer[0].CopyFrom(
+        onnx.helper.make_tensor("indices", onnx.TensorProto.INT32, [1], [-1]))
+    source.graph.node.insert(0, onnx.helper.make_node(
+        "Cast", ["indices"], ["axes"], to=onnx.TensorProto.INT64))
+    onnx.checker.check_model(source)
+    model = ConvertModel(source, quirks={"Quantized": {"enabled": True}})
+    data = torch.tensor([[[1., 3.], [2., 8.]]])
+    session = _export_reduction(model, (data,), 13, ["x"])
+    actual, = session.run(None, {"x": data.numpy()})
+    np.testing.assert_array_equal(actual, [[[2.], [5.]]])

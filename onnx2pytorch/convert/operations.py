@@ -87,15 +87,16 @@ def convert_operations(onnx_graph, opset_version, batch_dim=0, enable_pruning=Tr
     quantized_make_op = None
     if _quantized_ops_enabled(quirks):
         from onnx2pytorch.operations.quantized_ops import (
-            make_quantized_op as quantized_make_op,
+            _fixed_reduction_inputs, make_quantized_op as quantized_make_op,
         )
+        fixed_inputs = _fixed_reduction_inputs(onnx_graph, weights)
 
     for i, node in enumerate(onnx_graph.node):
         # extract only useful inputs
         params = [weights[par_name] for par_name in node.input if par_name in weights]
 
         quantized_op = (
-            quantized_make_op(node, quirks.get("Quantized", {}))
+            quantized_make_op(node, quirks.get("Quantized", {}), fixed_inputs=fixed_inputs)
             if quantized_make_op is not None else None)
         if quantized_op is not None:
             op = quantized_op

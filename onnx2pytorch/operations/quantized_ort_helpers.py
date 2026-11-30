@@ -442,7 +442,7 @@ def ort_softmax(x, axis):
     return _ORTSoftmaxOp.apply(x, int(axis))
 
 
-def _normalize_axes(axes, ndim, noop_with_empty_axes=False):
+def _normalize_axes(axes, ndim, noop_with_empty_axes):
     axes = to_int_list(axes)
     if not axes:
         return () if noop_with_empty_axes else tuple(range(ndim))
@@ -480,17 +480,39 @@ def _ort_reduce_session(op_type, axes, keepdims):
     return _ORT_REDUCE_SESSIONS[key]
 
 
+def _reduce_axes(op_type, x, axes, keepdims):
+    if not axes:
+        return x
+    if torch.jit.is_tracing() or x.dtype != torch.float32:
+        reduce = torch.mean if op_type == "ReduceMean" else torch.sum
+        return reduce(x, dim=axes, keepdim=bool(keepdims))
+    session = _ort_reduce_session(op_type, axes, keepdims)
+    y = session.run(None, {"x": x.detach().cpu().numpy()})[0]
+    return torch.from_numpy(y).to(device=x.device)
+
+
 class _ORTReduceOp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, op_type, axes, keepdims):
-        normalized_axes = _normalize_axes(axes, x.ndim)
-        session = _ort_reduce_session(op_type, normalized_axes, keepdims)
-        y = session.run(None, {"x": x.detach().cpu().numpy()})[0]
+    def forward(ctx, x, op_type, axes, keepdims, noop_with_empty_axes):
         ctx.op_type = op_type
-        ctx.axes = normalized_axes
+        ctx.axes = _normalize_axes(axes, x.ndim, noop_with_empty_axes)
         ctx.keepdims = bool(keepdims)
         ctx.input_shape = tuple(x.shape)
-        return torch.from_numpy(y).to(device=x.device)
+        return _reduce_axes(op_type, x, ctx.axes, keepdims)
+
+    @staticmethod
+    def symbolic(g, x, op_type, axes, keepdims, noop_with_empty_axes):
+        min_opset = 18 if op_type == "ReduceMean" else 13
+        if g.opset < min_opset:
+            raise ValueError(f"{op_type} with runtime axes requires ONNX opset {min_opset} or newer")
+        # The legacy exporter reads a constant axes value during ReduceMean's
+        # shape inference. Runtime axes select the output dimensions at execution.
+        node = g.block.addNode("onnx::" + op_type, [x, axes])
+        node.i_("keepdims", int(keepdims))
+        node.i_("noop_with_empty_axes", int(noop_with_empty_axes))
+        rank = x.type().dim()
+        sizes = [None] * rank if keepdims and rank is not None else None
+        return node.output().setType(x.type().with_sizes(sizes))
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -502,19 +524,18 @@ class _ORTReduceOp(torch.autograd.Function):
         if ctx.op_type == "ReduceMean":
             size = math.prod(ctx.input_shape[axis] for axis in ctx.axes)
             grad = grad / float(size)
-        return grad, None, None, None
+        return grad, None, None, None, None
 
 
-def ort_reduce(op_type, x, axes, keepdims, noop_with_empty_axes=False):
-    normalized_axes = _normalize_axes(axes, x.ndim, noop_with_empty_axes)
-    if not normalized_axes:
-        return x
-    if torch.jit.is_tracing() or x.dtype != torch.float32:
-        dim = tuple(normalized_axes)
-        if op_type == "ReduceMean":
-            return torch.mean(x, dim=dim, keepdim=bool(keepdims))
-        return torch.sum(x, dim=dim, keepdim=bool(keepdims))
-    return _ORTReduceOp.apply(x, op_type, normalized_axes, bool(keepdims))
+def ort_reduce(op_type, x, axes, keepdims, noop_with_empty_axes=False, runtime_axes=False):
+    tracing = torch.jit.is_tracing()
+    # Eager FP32 uses ORT's forward and analytic gradient. A traced runtime
+    # axes tensor stays an argument of the same autograd function.
+    if ((tracing and runtime_axes and isinstance(axes, torch.Tensor))
+            or (not tracing and x.dtype == torch.float32)):
+        return _ORTReduceOp.apply(x, op_type, axes, keepdims, noop_with_empty_axes)
+    dims = _normalize_axes(axes, x.ndim, noop_with_empty_axes)
+    return _reduce_axes(op_type, x, dims, keepdims)
 
 
 def _torch_global_average_pool(x):

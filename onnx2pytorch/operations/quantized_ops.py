@@ -158,18 +158,22 @@ class Reduce(nn.Module):
     """ORT ReduceMean/ReduceSum module with analytic gradients."""
 
     def __init__(self, op_type, axes=None, keepdims=1, noop_with_empty_axes=False,
-                 has_axes_input=True):
+                 axes_input="runtime"):
         super().__init__()
         self.op_type = op_type
         self.axes = None if axes is None else [int(v) for v in axes]
         self.keepdims = bool(keepdims)
         self.noop_with_empty_axes = bool(noop_with_empty_axes)
-        self.has_axes_input = has_axes_input
+        # None represents an omitted input, including the ONNX empty-name
+        # placeholder. Fixed axes can use an attribute during older exports;
+        # runtime axes must remain a tensor operand.
+        self.axes_input = axes_input
 
     def forward(self, data, axes=None):
-        if not self.has_axes_input or axes is None:
+        if self.axes_input is None or axes is None:
             axes = self.axes
-        return ort_reduce(self.op_type, data, axes, self.keepdims, self.noop_with_empty_axes)
+        return ort_reduce(self.op_type, data, axes, self.keepdims,
+                          self.noop_with_empty_axes, self.axes_input == "runtime")
 
 
 class Erf(nn.Module):
@@ -338,7 +342,7 @@ class SkipLayerNormalization(nn.Module):
             simplified=False)
 
 
-def _make_op(node, quirks):
+def _make_op(node, quirks, fixed_inputs):
     op_type = node.op_type
     if op_type == "Add":
         return BroadcastAdd()
@@ -351,12 +355,15 @@ def _make_op(node, quirks):
     if op_type == "Softmax":
         return Softmax(axis=_attr(node, "axis", -1))
     if op_type in ("ReduceMean", "ReduceSum"):
+        axes_input = None
+        if len(node.input) > 1 and node.input[1]:
+            axes_input = "fixed" if node.input[1] in fixed_inputs else "runtime"
         return Reduce(
             op_type,
             axes=_attr(node, "axes", None),
             keepdims=_attr(node, "keepdims", 1),
             noop_with_empty_axes=_attr(node, "noop_with_empty_axes", 0),
-            has_axes_input=len(node.input) > 1 and bool(node.input[1]))
+            axes_input=axes_input)
     if op_type == "GlobalAveragePool":
         return GlobalAveragePool()
     if op_type == "QuantizeLinear":
@@ -407,10 +414,27 @@ def _make_op(node, quirks):
     return None
 
 
-def make_quantized_op(node, quirks=None):
+def _fixed_reduction_inputs(graph, initializers):
+    """Find axes computed entirely from fixed ONNX data."""
+    fixed = set(initializers)
+    # These operators can produce different results from the same tensor inputs.
+    stochastic = {"Bernoulli", "Dropout", "Multinomial", "RandomNormalLike", "RandomUniformLike"}
+    for node in graph.node:
+        if node.op_type == "Constant" and node.domain in ("", "ai.onnx"):
+            fixed.update(node.output)
+        elif (node.input and all(not name or name in fixed for name in node.input)
+              and node.domain in ("", "ai.onnx") and node.op_type not in stochastic
+              and not any(attr.type in (onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS)
+                          for attr in node.attribute)):
+            # Subgraphs can use tensors from their enclosing graph.
+            fixed.update(node.output)
+    return fixed
+
+
+def make_quantized_op(node, quirks=None, fixed_inputs=()):
     """Return a Quantized-compatible op for ``node``, or ``None``."""
     quirks = quirks if isinstance(quirks, dict) else {}
-    op = _make_op(node, quirks)
+    op = _make_op(node, quirks, fixed_inputs)
     if op is None:
         return None
     op_name = f"{node.op_type}_{node.output[0]}"
